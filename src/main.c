@@ -1,26 +1,26 @@
-/*
- * TODO:
- * 1. Add the stb_image_resize header and resize the frame buffer before normalizing it.
- * 2. Use the input_data buffer instead the frame_buffer as the input tensor data.
- */
-
+#define STB_IMAGE_RESIZE_IMPLEMENTATION
 #define SDL_MAIN_USE_CALLBACKS (1)
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <onnxruntime_c_api.h>
+#include <stb_image_resize2.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
-#define TITLE         ("Gestures")
-#define MODEL_PATH    ("/home/f01zy/Programming/Gestures/resources/hand_landmark_full.onnx")
-#define FPS           (60.0f)
-#define SCREEN_WIDTH  (600.0f)
-#define SCREEN_HEIGHT (480.0f)
-#define CAMERA_WIDTH  (640.0f)
-#define CAMERA_HEIGHT (480.0f)
-#define FRAME_SIZE    ((CAMERA_WIDTH) * (CAMERA_HEIGHT) * 3)
-#define FRAME_PITCH   ((CAMERA_WIDTH) * 3)
+#define TITLE          ("Gestures")
+#define MODEL_PATH     ("/home/f01zy/Programming/Gestures/resources/hand_landmark_sparse_Nx3x224x224.onnx")
+#define FPS            (60.0f)
+#define SCREEN_WIDTH   (600.0f)
+#define SCREEN_HEIGHT  (480.0f)
+#define FRAME_WIDTH    (640.0f)
+#define FRAME_HEIGHT   (480.0f)
+#define FRAME_SIZE     ((FRAME_WIDTH) * (FRAME_HEIGHT) * 3 * sizeof(uint8_t))
+#define FRAME_PITCH    ((FRAME_WIDTH) * 3)
+#define INPUT_CHANNELS (3)
+#define INPUT_HEIGHT   (224)
+#define INPUT_WIDTH    (224)
+#define INPUT_SIZE     (1 * (INPUT_CHANNELS) * (INPUT_HEIGHT) * (INPUT_WIDTH) * sizeof(float))
 
 typedef struct {
   SDL_Window *window;
@@ -30,7 +30,8 @@ typedef struct {
 
 typedef struct {
   SDL_Texture *texture;
-  uint8_t *frame_buffer;
+  uint8_t *frame;
+  uint8_t *resized_frame;
   float *input_data;
   FILE *camera;
 } Resources;
@@ -42,7 +43,6 @@ typedef struct {
   OrtSession *session;
   OrtMemoryInfo *memory_info;
   OrtValue *input_tensor;
-  OrtValue *output_tensor;
   OrtTensorTypeAndShapeInfo *output_info;
 } Ort;
 
@@ -52,11 +52,10 @@ typedef struct {
   Ort ort;
 } App;
 
-const int64_t input_shape[] = {1, 256, 256, 3};
-const size_t input_size = input_shape[0] * input_shape[1] * input_shape[2] * input_shape[3];
-const char *input_names[] = {"inputs:0"};
+const int64_t input_shape[] = {1, INPUT_CHANNELS, INPUT_HEIGHT, INPUT_WIDTH};
+const char *input_names[] = {"input"};
 const size_t input_names_len = sizeof(input_names) / sizeof(*input_names);
-const char *output_names[] = {"Identity:0", "Identity_1:0", "Identity_2:0"};
+const char *output_names[] = {"xyz_x21", "hand_score", "lefthand_0_or_righthand_1"};
 const size_t output_names_len = sizeof(output_names) / sizeof(*output_names);
 
 float get_deltatime(float prev) { return (SDL_GetTicks() - prev) / 1000.0f; }
@@ -80,28 +79,38 @@ bool initialize_camera_pipe(FILE **camera) {
   return true;
 }
 
-void normalize_camera_frame(float *data, uint8_t *frame) {
-  for (int c = 0; c < 3; c++) {
-    for (int h = 0; h < 224; h++) {
-      for (int w = 0; w < 224; w++) {
-        int src_idx = (h * 224 + w) * 3 + c;
-        int dst_idx = c * 224 * 224 + h * 224 + w;
-        data[dst_idx] = frame[src_idx] / 255.0f;
+void hwc_to_chw(const uint8_t *src, float *dst, int H, int W, int C) {
+  int plane_size = H * W;
+  for (int h = 0; h < H; ++h) {
+    for (int w = 0; w < W; ++w) {
+      for (int c = 0; c < C; ++c) {
+        int hwc_idx = (h * W + w) * C + c;
+        int chw_idx = c * plane_size + h * W + w;
+        dst[chw_idx] = src[hwc_idx];
       }
     }
   }
 }
 
+void frame_to_input_data(const uint8_t *frame, uint8_t *resized_frame, float *data) {
+  uint8_t *resized = stbir_resize_uint8_linear(frame, FRAME_WIDTH, FRAME_HEIGHT, 0, resized_frame, INPUT_WIDTH, INPUT_HEIGHT, 0, STBIR_RGB);
+  if (!resized) {
+    printf("Failed to resize original frame to input data format\n");
+    exit(1);
+  }
+  hwc_to_chw(resized, data, INPUT_HEIGHT, INPUT_WIDTH, INPUT_CHANNELS);
+}
+
 bool read_camera_pipe(FILE *camera, uint8_t *frame_buffer) { return fread(frame_buffer, 1, FRAME_SIZE, camera) == FRAME_SIZE; }
 
-#define CHECK_ORT_ERROR(ort, val) (internal_ort_error_check((ort), (val), #val, __FILE__, __LINE__))
-
-static void internal_ort_error_check(Ort *ort, OrtStatus *status, const char *text, const char *file, int line) {
+void internal_ort_error_check(Ort *ort, OrtStatus *status, const char *text, const char *file, int line) {
   if (!status) return;
   printf("Got onnxruntime error: %s, (%s at line %d in %s)\n", ort->api->GetErrorMessage(status), text, line, file);
   ort->api->ReleaseStatus(status);
   exit(1);
 }
+
+#define CHECK_ORT_ERROR(ort, val) (internal_ort_error_check((ort), (val), #val, __FILE__, __LINE__))
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
   SDL_SetAppMetadata("Gestures", "1.0.0", NULL);
@@ -120,9 +129,10 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
     return SDL_APP_FAILURE;
   }
 
-  res->frame_buffer = SDL_malloc(FRAME_SIZE);
-  res->input_data = SDL_malloc(input_size);
-  res->texture = SDL_CreateTexture(state->renderer, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, CAMERA_WIDTH, CAMERA_HEIGHT);
+  res->frame = SDL_malloc(FRAME_SIZE);
+  res->resized_frame = SDL_malloc(INPUT_SIZE);
+  res->input_data = SDL_malloc(INPUT_SIZE);
+  res->texture = SDL_CreateTexture(state->renderer, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, FRAME_WIDTH, FRAME_HEIGHT);
   if (!initialize_camera_pipe(&res->camera)) return SDL_APP_FAILURE;
 
   ort->api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
@@ -130,8 +140,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
   CHECK_ORT_ERROR(ort, ort->api->CreateSessionOptions(&ort->options));
   CHECK_ORT_ERROR(ort, ort->api->CreateSession(ort->env, MODEL_PATH, ort->options, &ort->session));
   CHECK_ORT_ERROR(ort, ort->api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &ort->memory_info));
-  CHECK_ORT_ERROR(ort, ort->api->CreateTensorWithDataAsOrtValue(ort->memory_info, res->frame_buffer, FRAME_SIZE, input_shape, 4,
-                                                                ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &ort->input_tensor));
+  CHECK_ORT_ERROR(ort, ort->api->CreateTensorWithDataAsOrtValue(ort->memory_info, res->input_data, INPUT_SIZE, input_shape, 4,
+                                                                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &ort->input_tensor));
 
   *appstate = state;
   return SDL_APP_CONTINUE;
@@ -142,23 +152,39 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
   State *state = &app->state;
   Resources *res = &app->res;
   Ort *ort = &app->ort;
+
+  const OrtValue *input_tensors[1] = {ort->input_tensor};
+  OrtValue *output_tensors[3] = {NULL, NULL, NULL};
   size_t output_element_count = 0;
   float *output_values = NULL;
 
   if (!check_frame_delay(state->prev_frame)) return SDL_APP_CONTINUE;
-  if (!read_camera_pipe(res->camera, res->frame_buffer)) return SDL_APP_CONTINUE;
+  if (!read_camera_pipe(res->camera, res->frame)) return SDL_APP_CONTINUE;
 
-  CHECK_ORT_ERROR(ort, ort->api->Run(ort->session, NULL, input_names, (const OrtValue *const *)&ort->input_tensor, input_names_len, output_names,
-                                     output_names_len, &ort->output_tensor));
-  CHECK_ORT_ERROR(ort, ort->api->GetTensorTypeAndShape(ort->output_tensor, &ort->output_info));
-  CHECK_ORT_ERROR(ort, ort->api->GetTensorShapeElementCount(ort->output_info, &output_element_count));
-  if (output_element_count != output_names_len) {
-    printf("Expected to get %d output values, got %d instead!\n", (int)output_names_len, (int)output_element_count);
-    exit(1);
+  frame_to_input_data(res->frame, res->resized_frame, res->input_data);
+  CHECK_ORT_ERROR(ort, ort->api->Run(ort->session, NULL, input_names, input_tensors, input_names_len, output_names, output_names_len, output_tensors));
+  OrtValue *output_tensor = output_tensors[0];
+  if (!output_tensor) {
+    printf("Failed to get output tensor\n");
+    return SDL_APP_FAILURE;
   }
-  CHECK_ORT_ERROR(ort, ort->api->GetTensorMutableData(ort->output_tensor, (void **)&output_values));
 
-  SDL_UpdateTexture(res->texture, NULL, res->frame_buffer, FRAME_PITCH);
+  CHECK_ORT_ERROR(ort, ort->api->GetTensorTypeAndShape(output_tensor, &ort->output_info));
+  CHECK_ORT_ERROR(ort, ort->api->GetTensorShapeElementCount(ort->output_info, &output_element_count));
+  if (output_element_count != 63) {
+    printf("Output element count must be %d, but it is %d\n", 63, (int)output_element_count);
+    return SDL_APP_FAILURE;
+  }
+
+  CHECK_ORT_ERROR(ort, ort->api->GetTensorData(output_tensor, (const void **)&output_values));
+  for (int i = 0; i < 63; i += 3) {
+    float x = output_values[i];
+    float y = output_values[i + 1];
+    float z = output_values[i + 2];
+    printf("(%f, %f, %f)\n", x, y, z);
+  }
+
+  SDL_UpdateTexture(res->texture, NULL, res->frame, FRAME_PITCH);
   SDL_RenderTexture(state->renderer, res->texture, NULL, NULL);
 
   state->prev_frame = SDL_GetTicks();
@@ -181,10 +207,11 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result) {
 
   pclose(res->camera);
   SDL_DestroyTexture(res->texture);
-  SDL_free(res->frame_buffer);
+  SDL_free(res->frame);
+  SDL_free(res->resized_frame);
+  SDL_free(res->input_data);
 
   ort->api->ReleaseTensorTypeAndShapeInfo(ort->output_info);
-  ort->api->ReleaseValue(ort->output_tensor);
   ort->api->ReleaseValue(ort->input_tensor);
   ort->api->ReleaseMemoryInfo(ort->memory_info);
   ort->api->ReleaseSession(ort->session);

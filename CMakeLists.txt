@@ -17,6 +17,11 @@ add_executable(${TARGET} ${SOURCE})
 find_package(SDL3 REQUIRED)
 find_package(onnxruntime REQUIRED)
 
+target_include_directories(${TARGET} PRIVATE 
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+)
+
 target_link_libraries(${TARGET} PRIVATE 
   SDL3::SDL3
   onnxruntime
